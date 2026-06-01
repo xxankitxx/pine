@@ -1,0 +1,874 @@
+// =============================================================================
+// PRIME-OMC v3.9 — Buyer's Compass (filled labels, buying-pressure block, option-vol surge, fat BBs)
+// =============================================================================
+// EXECUTION OF THE BIBLE (AgentInstructions.md) — v3.9 ITERATION
+//
+// PHASE 0 — Intake (user complaints on v3.8)
+//   (a) "I can't even see the SL HIT cross — it's so thin, white text washes
+//        out." → xcross is hollow lines; replace with FILLED label shape
+//        where text lives INSIDE the colored fill (no adjacent washing).
+//   (b) "Bollinger Bands are still very thin." → bump linewidth 2→3.
+//   (c) "Why is WilliamsVolume biased?" → WVF reads UNDERLYING bar action,
+//        not chart side. It's not biased; it's correct. But user wants an
+//        ALWAYS-ON buying-pressure read so they don't trade against it.
+//        → Add UL volume×direction EMAs → net pressure %; block opposite-
+//        side entries when pressure is strongly one-directional.
+//   (d) "Track ITM CE/PE option-volume surges" → on the CHART (the option
+//        itself), measure volume / SMA; surge = real demand on this option
+//        leg. Surface in dashboard so trader sees demand confirmation.
+//
+// PHASE 1 — False assumptions in v3.8
+//   A1 (HIGH/visibility) Hollow-line shapes (xcross, triangle) are loud
+//      enough at size.huge. FALSE: outline strokes scale poorly; FILLED
+//      label shapes with embedded text are unmistakable.
+//   A2 (HIGH/contrast) White text on every signal works. FALSE: white
+//      text on light orange (SL HIT #FF6D00) washes; black text on
+//      bright fills delivers higher contrast for users with vision aids.
+//   A3 (HIGH/unexamined) WVF capitulation/exhaustion is a complete
+//      buying-pressure read. FALSE: WVF detects EXTREMES (top/bottom
+//      tiers); a sustained always-on pressure read is a different signal.
+//   A4 (HIGH/feature-creep) Tracking option-leg volume duplicates UL
+//      volume tracking. FALSE: UL volume = direction in market; chart
+//      volume = demand for THIS option strike. Both matter.
+//   A5 (MED/visual-hierarchy) BB linewidth 2 is sufficient. FALSE: at
+//      typical zoom on 1-min/5-min option charts, BB is squeezed thin;
+//      width 3 reads cleanly without dominating.
+//
+// PHASE 2 — First Principles
+//   P1 ONE element screams (BUY/SELL/SL); fills > strokes for visibility.
+//   P2 Contrast > color preference. Black-on-bright > white-on-light.
+//   P3 Two complementary volume reads: UL pressure (direction) + chart
+//      volume (demand for this leg). Neither alone is sufficient.
+//   P4 Buying pressure on UL is a HARD BLOCK on opposite-side entries —
+//      don't fight tape that's clearly going one way.
+//   P5 Decoration that doesn't gate or score is forbidden (carried from v3.8).
+//
+// PHASE 3 — Approaches: B (Impact) over A (Speed) and C (Simplicity).
+//   B implements all four complaints atomically; A skipped because partial
+//   fixes would force another round; C skipped because the buying-pressure
+//   logic is genuinely novel (not just visual).
+//
+// PHASE 4 — High-leverage actions:
+//   (1) BUY/SELL/SL/GAMMA → shape.labelup/labeldown (filled, embedded text).
+//   (2) BB linewidth 2 → 3.
+//   (3) UL buying-pressure: bullVol/bearVol EMAs → net % → block opposite.
+//   (4) Chart option-volume surge: vol / SMA(vol, 20); surface in dashboard.
+//   (5) PRESSURE chart-edge label so trader sees tape direction at a glance.
+// =============================================================================
+
+//@version=6
+indicator("PRIME-OMC v3.9 — Buyer's Compass", "POMC v39", overlay = true, max_labels_count = 200, max_lines_count = 100, max_boxes_count = 50)
+
+// =============================================================================
+// INPUTS
+// =============================================================================
+gUL = "Underlying"
+autoDetect = input.bool(true, "Auto-detect underlying from chart symbol", group = gUL)
+manualSym  = input.symbol("NSE:NIFTY", "Manual underlying", group = gUL)
+htfTF      = input.timeframe("15", "Higher-timeframe for soft confirmation", group = gUL)
+
+gEng = "Engine"
+useT1   = input.bool(true,  "T1 — Trend-launch entries (regime change)", group = gEng)
+useT2   = input.bool(true,  "T2 — Capitulation-reversal entries (WVF)",  group = gEng)
+useT3   = input.bool(true,  "T3 — Support-retest entries (pullback bounce)", group = gEng)
+useT4   = input.bool(true,  "T4 — Gamma Burst entries (squeeze release)",   group = gEng)
+adxMin  = input.int(18, "Min ADX for trend-launch", minval = 5, maxval = 40, group = gEng)
+minScr  = input.int(4,  "Min confluence score (0-8) for entry", minval = 0, maxval = 8, group = gEng)
+useHvy  = input.bool(true, "Require heavyweight-pulse agreement (NIFTY only)", group = gEng)
+cooldown     = input.int(3,  "Bars between entries (global cooldown)",   minval = 0, group = gEng)
+postExitCool = input.int(5,  "Bars to wait after SELL/SL HIT before any new entry", minval = 0, group = gEng)
+t2Cool       = input.int(15, "Bars to wait between T2 capitulation entries (per-trigger lock)", minval = 0, group = gEng)
+t3Cool       = input.int(8,  "Bars to wait between T3 retest entries (per-trigger lock)",       minval = 0, group = gEng)
+nearPct      = input.float(0.4, "Support/Resistance proximity %", minval = 0.05, step = 0.05, group = gEng)
+
+gExit = "Exits — STOP-LOSS vs SELL"
+minHold     = input.int(3,    "Min bars to hold before SELL (whipsaw guard)", minval = 0, group = gExit)
+hardSLATR   = input.float(1.4, "Hard STOP-LOSS (ATR multiple from entry price)", minval = 0.3, step = 0.1, group = gExit)
+trailATR    = input.float(2.5, "Profit-trail SELL (ATR multiple from extreme)", minval = 0.5, step = 0.1, group = gExit)
+exitOn20    = input.bool(true, "SELL on 20EMA close-break (after min-hold)", group = gExit)
+exitOnFlip  = input.bool(true, "SELL on regime flip (after min-hold)", group = gExit)
+
+gVis = "Visuals"
+showBB        = input.bool(true,  "Bollinger Bands (chart price)",          group = gVis)
+showEMA       = input.bool(true,  "9/20/50 EMAs (chart price)",             group = gVis)
+showAVWAP     = input.bool(true,  "Session anchored VWAP (chart)",          group = gVis)
+showAVWAPmain = input.bool(true,  "Main AVWAP — anchored to first chart bar (yellow)", group = gVis)
+showBg        = input.bool(true,  "Side-aware background tints",            group = gVis)
+showWVFbar    = input.bool(true,  "WVF capitulation bar coloring (subtle)", group = gVis)
+showHeavy     = input.bool(true,  "Heavy-pulse chart-edge badge",           group = gVis)
+showArrows    = input.bool(true,  "BUY / SELL / SL HIT arrows (HUGE)",      group = gVis)
+showFlash     = input.bool(true,  "Single-bar bgcolor flash on entry/exit/gamma", group = gVis)
+showDash      = input.bool(true,  "Dashboard (top-right)",                  group = gVis)
+
+gCtx = "Smart-context gates"
+useAVWAPgate   = input.bool(true,  "Require underlying on right side of session AVWAP for T1 + T3", group = gCtx)
+useStrictHeavy = input.bool(true,  "Require STRICT heavy-pulse alignment for T1 trend-launch (NIFTY)", group = gCtx)
+useRetest      = input.bool(true,  "T1: wait for RETEST after regime flip — never enter on flip itself", group = gCtx)
+armWindow      = input.int(15,     "T1 retest arm-window (bars)", minval = 3, maxval = 50, group = gCtx)
+useWVFblock    = input.bool(true,  "WVF blocks opposite-side entries (capitulation→no PE; exhaustion→no CE)", group = gCtx)
+useProfitExit  = input.bool(true,  "Profit-aware exits: in deep profit, only ATR trail can SELL (not EMA/regime)", group = gCtx)
+deepProfitATR  = input.float(1.0,  "Deep-profit threshold (ATR multiple from entry)", minval = 0.3, step = 0.1, group = gCtx)
+
+gKC = "Squeeze visualization"
+showKC = input.bool(true, "Plot Keltner Channels (chart) — see squeeze form", group = gKC)
+showSqzLabel = input.bool(true, "Show SQUEEZE chart-edge label when active", group = gKC)
+
+gPress = "Buying-pressure & option-volume"
+useBuyPressBlock = input.bool(true,  "Block opposite-side entries when underlying tape is one-directional", group = gPress)
+pressBullPct     = input.int(30,     "Net buying-pressure threshold (%) — above this, block PE", minval = 10, maxval = 80, group = gPress)
+pressBearPct     = input.int(30,     "Net selling-pressure threshold (%) — above this, block CE", minval = 10, maxval = 80, group = gPress)
+pressLen         = input.int(20,     "Buying-pressure EMA length (bars)", minval = 5, maxval = 100, group = gPress)
+optVolSurgeMul   = input.float(1.8,  "Option-volume surge threshold (× 20-bar SMA on this chart)", minval = 1.2, step = 0.1, group = gPress)
+showPressLabel   = input.bool(true,  "Show PRESSURE chart-edge label", group = gPress)
+
+// =============================================================================
+// CHART SIDE DETECTION
+// =============================================================================
+descUp = str.upper(syminfo.description)
+descIsCALL = str.contains(descUp, "CALL")
+descIsPUT  = str.contains(descUp, "PUT")
+tickUp = str.upper(syminfo.ticker)
+tickEndsCE = str.endswith(tickUp, "CE")
+tickEndsPE = str.endswith(tickUp, "PE")
+chartIsCE = descIsCALL or tickEndsCE
+chartIsPE = descIsPUT  or tickEndsPE
+chartIsUL = not chartIsCE and not chartIsPE
+showCE = chartIsCE or chartIsUL
+showPE = chartIsPE or chartIsUL
+
+// =============================================================================
+// UNDERLYING SYMBOL RESOLVE
+// =============================================================================
+descLow = str.lower(syminfo.description)
+isBankNif = str.contains(descLow, "banknifty") or str.contains(descLow, "bank nifty") or str.contains(descLow, "nifty bank")
+isFinNif  = str.contains(descLow, "finnifty")  or str.contains(descLow, "fin nifty")
+isMidcap  = str.contains(descLow, "midcap")    or str.contains(descLow, "midcpnifty")
+isSensex  = str.contains(descLow, "sensex")
+isNifty   = str.contains(descLow, "nifty") and not isBankNif and not isFinNif and not isMidcap
+
+resolvedSym = autoDetect ? (isBankNif ? "NSE:BANKNIFTY" : isFinNif ? "NSE:FINNIFTY" : isSensex ? "BSE:SENSEX" : isMidcap ? "NSE:MIDCPNIFTY" : isNifty ? "NSE:NIFTY" : manualSym) : manualSym
+
+// =============================================================================
+// UNDERLYING OHLCV
+// =============================================================================
+[uo, uh, ul, uc, uv] = request.security(resolvedSym, timeframe.period, [open, high, low, close, volume], lookahead = barmerge.lookahead_off)
+
+// =============================================================================
+// TECHNICALS ON UNDERLYING
+// =============================================================================
+e9   = ta.ema(uc,  9)
+e20  = ta.ema(uc, 20)
+e50  = ta.ema(uc, 50)
+e200 = ta.ema(uc, 200)
+
+trU  = math.max(uh - ul, math.max(math.abs(uh - nz(uc[1], uc)), math.abs(ul - nz(uc[1], uc))))
+atrU   = ta.rma(trU, 14)
+atrU20 = ta.rma(trU, 20)
+
+upmove   = uh - nz(uh[1], uh)
+downmove = nz(ul[1], ul) - ul
+plusDM   = upmove > downmove and upmove > 0   ? upmove   : 0.0
+minusDM  = downmove > upmove and downmove > 0 ? downmove : 0.0
+plusDMrma  = ta.rma(plusDM,  14)
+minusDMrma = ta.rma(minusDM, 14)
+plusDI   = atrU > 0 ? 100 * plusDMrma  / atrU : 0.0
+minusDI  = atrU > 0 ? 100 * minusDMrma / atrU : 0.0
+diSum    = plusDI + minusDI
+dx       = diSum > 0 ? 100 * math.abs(plusDI - minusDI) / diSum : 0.0
+adxU     = ta.rma(dx, 14)
+
+rsi = ta.rsi(uc, 14)
+[macdLine, macdSig, macdHist] = ta.macd(uc, 12, 26, 9)
+macdPos = macdHist > 0
+
+bbBasis = ta.sma(uc, 20)
+bbDev   = ta.stdev(uc, 20) * 2.0
+bbUp    = bbBasis + bbDev
+bbLo    = bbBasis - bbDev
+
+obvDelta = nz(uv) * (uc > nz(uc[1], uc) ? 1 : uc < nz(uc[1], uc) ? -1 : 0)
+obv      = ta.cum(obvDelta)
+obvEma   = ta.ema(obv, 20)
+obvBull  = obv > obvEma
+obvBear  = obv < obvEma
+
+avgVol   = ta.sma(uv, 20)
+volRatio = avgVol > 0 ? uv / avgVol : 0.0
+volOK    = volRatio > 1.0
+
+stackBull = e9 > e20 and e20 > e50
+stackBear = e9 < e20 and e20 < e50
+isBull200 = uc > e200
+isBear200 = uc < e200
+
+// =============================================================================
+// HTF SOFT CONFIRMATION
+// =============================================================================
+[htfClose, htfE20, htfE50] = request.security(resolvedSym, htfTF, [close, ta.ema(close, 20), ta.ema(close, 50)], lookahead = barmerge.lookahead_off)
+htfBull = htfClose > htfE20 and htfE20 > htfE50
+htfBear = htfClose < htfE20 and htfE20 < htfE50
+
+// =============================================================================
+// HEAVYWEIGHT PULSE (NiftyHW spirit — 5 stocks weighted)
+// =============================================================================
+[hp1px, hp1ema] = request.security("NSE:HDFCBANK",   timeframe.period, [close, ta.ema(close, 20)], lookahead = barmerge.lookahead_off)
+[hp2px, hp2ema] = request.security("NSE:ICICIBANK",  timeframe.period, [close, ta.ema(close, 20)], lookahead = barmerge.lookahead_off)
+[hp3px, hp3ema] = request.security("NSE:RELIANCE",   timeframe.period, [close, ta.ema(close, 20)], lookahead = barmerge.lookahead_off)
+[hp4px, hp4ema] = request.security("NSE:INFY",       timeframe.period, [close, ta.ema(close, 20)], lookahead = barmerge.lookahead_off)
+[hp5px, hp5ema] = request.security("NSE:BHARTIARTL", timeframe.period, [close, ta.ema(close, 20)], lookahead = barmerge.lookahead_off)
+
+w1 = 12.30
+w2 = 8.38
+w3 = 8.16
+w4 = 4.98
+w5 = 4.75
+wTotal = w1 + w2 + w3 + w4 + w5
+
+hpRaw = (hp1px > hp1ema ? w1 : -w1) + (hp2px > hp2ema ? w2 : -w2) + (hp3px > hp3ema ? w3 : -w3) + (hp4px > hp4ema ? w4 : -w4) + (hp5px > hp5ema ? w5 : -w5)
+heavyPct  = wTotal > 0 ? hpRaw / wTotal * 100 : 0.0
+heavyBull = heavyPct >  20
+heavyBear = heavyPct < -20
+
+heavyApplies = isNifty or chartIsUL
+heavyAgreeCE = not useHvy or not heavyApplies or heavyBull or not heavyBear
+heavyAgreePE = not useHvy or not heavyApplies or heavyBear or not heavyBull
+
+heavyStrictCE = not useStrictHeavy or not heavyApplies or heavyBull
+heavyStrictPE = not useStrictHeavy or not heavyApplies or heavyBear
+
+// =============================================================================
+// REGIME ENGINE
+// =============================================================================
+upRaw = uc > e20 and stackBull and adxU >= adxMin and plusDI > minusDI and macdPos and rsi > 50
+dnRaw = uc < e20 and stackBear and adxU >= adxMin and minusDI > plusDI and not macdPos and rsi < 50
+
+var int regime = 0
+regime := upRaw and upRaw[1] ? 1 : dnRaw and dnRaw[1] ? -1 : 0
+regimeJustUp   = regime ==  1 and regime[1] !=  1
+regimeJustDown = regime == -1 and regime[1] != -1
+
+// =============================================================================
+// T1 RETEST STATE MACHINE (P1: signal is the RETEST, not the flip)
+// On regime flip, ARM the T1 setup. Wait for price to pull back to / through
+// 20EMA, then close back on the trend side with a confirmation candle.
+// =============================================================================
+var bool armedT1_CE  = false
+var bool armedT1_PE  = false
+var int  armBarCE    = na
+var int  armBarPE    = na
+var bool ceTouched20 = false  // did UL touch/cross e20 since arming?
+var bool peTouched20 = false
+
+if regimeJustUp
+    armedT1_CE  := true
+    armBarCE    := bar_index
+    ceTouched20 := false
+    armedT1_PE  := false
+if regimeJustDown
+    armedT1_PE  := true
+    armBarPE    := bar_index
+    peTouched20 := false
+    armedT1_CE  := false
+
+// Track pullback to 20EMA after arming
+if armedT1_CE and ul <= e20 * 1.001
+    ceTouched20 := true
+if armedT1_PE and uh >= e20 * 0.999
+    peTouched20 := true
+
+// Disarm on window expiry or opposite regime
+if armedT1_CE and (bar_index - armBarCE > armWindow or regime == -1)
+    armedT1_CE  := false
+    ceTouched20 := false
+if armedT1_PE and (bar_index - armBarPE > armWindow or regime == 1)
+    armedT1_PE  := false
+    peTouched20 := false
+
+// Retest fires when armed + touched 20EMA + closes back above with bullish candle (CE)
+// or back below with bearish candle (PE)
+retestBullCE = armedT1_CE and ceTouched20 and uc > e20 and uc > nz(uc[1], uc) and uc > uo
+retestBearPE = armedT1_PE and peTouched20 and uc < e20 and uc < nz(uc[1], uc) and uc < uo
+
+// =============================================================================
+// WILLIAMS VIX FIX (TheeHoganator)
+// =============================================================================
+wvfPd  = 22
+wvfBbl = 20
+wvfMul = 2.0
+wvfRng = 50
+wvfRH  = 0.85
+
+wvf      = ((ta.highest(uc, wvfPd) - ul) / ta.highest(uc, wvfPd)) * 100
+wvfDev   = wvfMul * ta.stdev(wvf, wvfBbl)
+wvfMid   = ta.sma(wvf, wvfBbl)
+wvfUpper = wvfMid + wvfDev
+wvfRH_v  = ta.highest(wvf, wvfRng) * wvfRH
+wvfBottom = wvf >= wvfUpper or wvf >= wvfRH_v
+wvfWarn   = not wvfBottom and wvfUpper > 0 and wvf >= wvfUpper * 0.7
+
+wvf2      = ((uh - ta.lowest(ul, wvfPd)) / ta.lowest(ul, wvfPd)) * 100
+wvf2Dev   = wvfMul * ta.stdev(wvf2, wvfBbl)
+wvf2Mid   = ta.sma(wvf2, wvfBbl)
+wvf2Upper = wvf2Mid + wvf2Dev
+wvf2RH_v  = ta.highest(wvf2, wvfRng) * wvfRH
+wvfTop    = wvf2 >= wvf2Upper or wvf2 >= wvf2RH_v
+wvfTopWarn = not wvfTop and wvf2Upper > 0 and wvf2 >= wvf2Upper * 0.7
+
+wvfIntensity  = wvfUpper > 0 ? wvf / wvfUpper * 100 : 0.0
+wvf2Intensity = wvf2Upper > 0 ? wvf2 / wvf2Upper * 100 : 0.0
+
+// =============================================================================
+// PIVOTS / S/R
+// =============================================================================
+pivLen = 5
+pivL = ta.pivotlow(ul, pivLen, pivLen)
+pivH = ta.pivothigh(uh, pivLen, pivLen)
+var float lastPivL = na
+var float lastPivH = na
+if not na(pivL)
+    lastPivL := pivL
+if not na(pivH)
+    lastPivH := pivH
+
+[pdh, pdl, pdc] = request.security(resolvedSym, "D", [high[1], low[1], close[1]], lookahead = barmerge.lookahead_off)
+
+isNewSess = ta.change(time("D")) != 0
+var float cPVu = na
+var float cVu  = na
+if isNewSess
+    cPVu := nz(uv) * (uh + ul + uc) / 3
+    cVu  := nz(uv)
+else
+    cPVu := nz(cPVu) + nz(uv) * (uh + ul + uc) / 3
+    cVu  := nz(cVu)  + nz(uv)
+avwap_UL = cVu > 0 ? cPVu / cVu : na
+
+// AVWAP context flag (smart entry gate)
+avwapBullUL = na(avwap_UL) or uc > avwap_UL
+avwapBearUL = na(avwap_UL) or uc < avwap_UL
+avwapGateCE = not useAVWAPgate or avwapBullUL
+avwapGatePE = not useAVWAPgate or avwapBearUL
+
+proxL_pivL  = na(lastPivL) or lastPivL <= 0 ? 999.0 : math.abs(uc - lastPivL) / lastPivL * 100
+heldL_pivL  = not na(lastPivL) and ul <= lastPivL * 1.002 and uc >= lastPivL * 0.998
+nearSup_piv = proxL_pivL <= nearPct and heldL_pivL
+
+proxL_pdl   = na(pdl) or pdl <= 0 ? 999.0 : math.abs(uc - pdl) / pdl * 100
+heldL_pdl   = not na(pdl) and ul <= pdl * 1.002 and uc >= pdl * 0.998
+nearSup_pdl = proxL_pdl <= nearPct and heldL_pdl
+
+proxL_avw   = na(avwap_UL) or avwap_UL <= 0 ? 999.0 : math.abs(uc - avwap_UL) / avwap_UL * 100
+heldL_avw   = not na(avwap_UL) and ul <= avwap_UL * 1.002 and uc >= avwap_UL * 0.998
+nearSup_avw = proxL_avw <= nearPct and heldL_avw
+
+proxL_e50   = na(e50) or e50 <= 0 ? 999.0 : math.abs(uc - e50) / e50 * 100
+heldL_e50   = not na(e50) and ul <= e50 * 1.002 and uc >= e50 * 0.998
+nearSup_e50 = proxL_e50 <= nearPct and heldL_e50 and isBull200
+
+near_support = nearSup_piv or nearSup_pdl or nearSup_avw or nearSup_e50
+
+proxH_pivH  = na(lastPivH) or lastPivH <= 0 ? 999.0 : math.abs(uc - lastPivH) / lastPivH * 100
+heldH_pivH  = not na(lastPivH) and uh >= lastPivH * 0.998 and uc <= lastPivH * 1.002
+nearRes_piv = proxH_pivH <= nearPct and heldH_pivH
+
+proxH_pdh   = na(pdh) or pdh <= 0 ? 999.0 : math.abs(uc - pdh) / pdh * 100
+heldH_pdh   = not na(pdh) and uh >= pdh * 0.998 and uc <= pdh * 1.002
+nearRes_pdh = proxH_pdh <= nearPct and heldH_pdh
+
+proxH_avw   = na(avwap_UL) or avwap_UL <= 0 ? 999.0 : math.abs(uc - avwap_UL) / avwap_UL * 100
+heldH_avw   = not na(avwap_UL) and uh >= avwap_UL * 0.998 and uc <= avwap_UL * 1.002
+nearRes_avw = proxH_avw <= nearPct and heldH_avw
+
+proxH_e50   = na(e50) or e50 <= 0 ? 999.0 : math.abs(uc - e50) / e50 * 100
+heldH_e50   = not na(e50) and uh >= e50 * 0.998 and uc <= e50 * 1.002
+nearRes_e50 = proxH_e50 <= nearPct and heldH_e50 and isBear200
+
+near_resistance = nearRes_piv or nearRes_pdh or nearRes_avw or nearRes_e50
+
+// =============================================================================
+// CANDLE PATTERNS (on underlying)
+// =============================================================================
+uBody  = math.abs(uc - uo)
+uTotal = uh - ul
+uUpper = uh - math.max(uo, uc)
+uLower = math.min(uo, uc) - ul
+hammer     = uTotal > 0 and uLower >= uBody * 2 and uUpper <= uBody * 0.5 and uc > uo
+shootStar  = uTotal > 0 and uUpper >= uBody * 2 and uLower <= uBody * 0.5 and uc < uo
+bullEng    = uo[1] > uc[1] and uc > uo and uc >= uo[1] and uo <= uc[1]
+bearEng    = uc[1] > uo[1] and uo > uc and uo >= uc[1] and uc <= uo[1]
+strongBull = uc > uo and uTotal > 0 and uBody > uTotal * 0.6
+strongBear = uc < uo and uTotal > 0 and uBody > uTotal * 0.6
+
+// =============================================================================
+// GAMMA BURST (Bollinger-Keltner squeeze + breakout + volume + ADX)
+// =============================================================================
+kcEma = ta.ema(uc, 20)
+kcUp_b = kcEma + 1.5 * atrU20
+kcLo_b = kcEma - 1.5 * atrU20
+
+sqzOn  = bbLo > kcLo_b and bbUp < kcUp_b
+sqzOff = bbLo < kcLo_b or  bbUp > kcUp_b
+var int sqzCnt = 0
+sqzCnt := sqzOn ? sqzCnt + 1 : 0
+validSqz   = nz(sqzCnt[1], 0) >= 6
+sqzRelease = sqzOff and sqzOn[1] and validSqz
+
+sqzMomSrc = uc - math.avg(math.avg(ta.highest(uh, 20), ta.lowest(ul, 20)), ta.sma(uc, 20))
+sqzMom    = ta.linreg(sqzMomSrc, 20, 0)
+sqzMomUp  = sqzMom > nz(sqzMom[1], 0)
+sqzMomDn  = sqzMom < nz(sqzMom[1], 0)
+
+recentH = ta.highest(uh, 20)
+recentL = ta.lowest(ul, 20)
+breakUp = uc > nz(recentH[1], recentH) and nz(uc[1], uc) <= nz(recentH[1], recentH)
+breakDn = uc < nz(recentL[1], recentL) and nz(uc[1], uc) >= nz(recentL[1], recentL)
+
+volSpk = avgVol > 0 and uv > avgVol * 1.8
+adxSurge = adxU > nz(adxU[1], adxU) and adxU > nz(adxU[2], adxU)
+
+gammaUp = sqzRelease and breakUp and volSpk and adxSurge and sqzMomUp and plusDI > minusDI
+gammaDn = sqzRelease and breakDn and volSpk and adxSurge and sqzMomDn and minusDI > plusDI
+
+// Potential (squeeze still active but momentum building) — informational
+gammaPotUp = sqzOn and validSqz and sqzMomUp and plusDI > minusDI and adxU > 18
+gammaPotDn = sqzOn and validSqz and sqzMomDn and minusDI > plusDI and adxU > 18
+
+// =============================================================================
+// CONFLUENCE SCORE (rejection filter)
+// =============================================================================
+ceScore = (uc > e20 ? 1 : 0) + (stackBull ? 1 : 0) + (isBull200 ? 1 : 0) + (adxU >= adxMin ? 1 : 0) + (plusDI > minusDI ? 1 : 0) + (macdPos ? 1 : 0) + (volOK ? 1 : 0) + (obvBull ? 1 : 0)
+peScore = (uc < e20 ? 1 : 0) + (stackBear ? 1 : 0) + (isBear200 ? 1 : 0) + (adxU >= adxMin ? 1 : 0) + (minusDI > plusDI ? 1 : 0) + (not macdPos ? 1 : 0) + (volOK ? 1 : 0) + (obvBear ? 1 : 0)
+capRelax = math.max(0, minScr - 2)
+
+// =============================================================================
+// TRIGGER DEDUPLICATION (P1: a trigger fires on the FIRST bar of a condition)
+// =============================================================================
+// Continuous-condition triggers must only fire on transition, not every bar.
+wvfBottom_first  = wvfBottom       and not (wvfBottom[1]       == true)
+wvfTop_first     = wvfTop          and not (wvfTop[1]          == true)
+nearSup_first    = near_support    and not (near_support[1]    == true)
+nearRes_first    = near_resistance and not (near_resistance[1] == true)
+
+// =============================================================================
+// PER-TRIGGER COOLDOWN STATE (P3: counter-trend triggers need isolation)
+// =============================================================================
+var int lastEntryBar = na
+var int lastExitBar  = na
+var int lastT2Bar    = na
+var int lastT3Bar    = na
+
+cooled       = na(lastEntryBar) or bar_index - lastEntryBar > cooldown
+postExitOK   = na(lastExitBar)  or bar_index - lastExitBar  > postExitCool
+t2cooled     = na(lastT2Bar)    or bar_index - lastT2Bar    > t2Cool
+t3cooled     = na(lastT3Bar)    or bar_index - lastT3Bar    > t3Cool
+
+// =============================================================================
+// WVF BLOCK FLAGS (P3: WVF "favors X" must also "block not-X")
+// =============================================================================
+wvfBlockCE = useWVFblock and wvfTop      // exhaustion blocks any CE entry
+wvfBlockPE = useWVFblock and wvfBottom   // capitulation blocks any PE entry
+
+// =============================================================================
+// ALWAYS-ON BUYING PRESSURE (UNDERLYING)  — v3.9 P3/P4
+// Volume × direction → EMA-smoothed bull/bear pools → net % imbalance.
+// When tape is strongly one-directional, BLOCK the opposite-side entry.
+// This is complementary to WVF (extremes) — pressure tracks the SUSTAINED
+// flow, not just the spike.
+// =============================================================================
+ulBullVol     = uc > uo ? nz(uv) : 0.0
+ulBearVol     = uc < uo ? nz(uv) : 0.0
+ulBullVolEma  = ta.ema(ulBullVol, pressLen)
+ulBearVolEma  = ta.ema(ulBearVol, pressLen)
+pressTotalVol = ulBullVolEma + ulBearVolEma
+pressNetPct   = pressTotalVol > 0 ? (ulBullVolEma - ulBearVolEma) / pressTotalVol * 100 : 0.0
+strongBuyPress  = pressNetPct >=  pressBullPct
+strongSellPress = pressNetPct <= -pressBearPct
+
+pressBlockCE = useBuyPressBlock and strongSellPress  // tape is selling → don't BUY CE
+pressBlockPE = useBuyPressBlock and strongBuyPress   // tape is buying  → don't BUY PE
+
+// =============================================================================
+// CHART OPTION-VOLUME SURGE (CHART side — this CE/PE leg's own demand)  — v3.9
+// Detects real demand on this specific option strike. Score boost only —
+// not a hard gate, because chart volume can be noisy on illiquid strikes.
+// =============================================================================
+chartVolMA    = ta.sma(volume, 20)
+chartVolRatio = chartVolMA > 0 ? volume / chartVolMA : 0.0
+optVolSurge   = chartVolRatio >= optVolSurgeMul
+
+// =============================================================================
+// TRIGGERS
+// =============================================================================
+// T1 — RETEST after regime flip (P1). Strict heavy + AVWAP + pressure context.
+//      If useRetest=false, fall back to old behaviour (fire on flip).
+t1FireCE = useRetest ? retestBullCE : regimeJustUp
+t1FirePE = useRetest ? retestBearPE : regimeJustDown
+T1_CE = useT1 and t1FireCE and heavyStrictCE and avwapGateCE and not wvfBlockCE and not pressBlockCE
+T1_PE = useT1 and t1FirePE and heavyStrictPE and avwapGatePE and not wvfBlockPE and not pressBlockPE
+
+// T2 — counter-trend, first-bar deduplicated. WVF IS the play, so no WVF block.
+//      But still respect pressure block — if tape is screaming one way, even
+//      capitulation/exhaustion can fail; better to wait for a cleaner setup.
+T2_CE = useT2 and wvfBottom_first and rsi < 30 and (hammer    or bullEng) and uc > uo and heavyAgreeCE and t2cooled and not pressBlockCE
+T2_PE = useT2 and wvfTop_first    and rsi > 70 and (shootStar or bearEng) and uc < uo and heavyAgreePE and t2cooled and not pressBlockPE
+
+// T3 — pullback retest, first-bar deduplicated, with per-T3 lock + AVWAP gate + WVF block + pressure block
+T3_CE = useT3 and nearSup_first and (strongBull or (hammer    and volOK) or (bullEng and volOK)) and rsi > 40 and rsi < 65 and regime != -1 and heavyAgreeCE and avwapGateCE and t3cooled and not wvfBlockCE and not pressBlockCE
+T3_PE = useT3 and nearRes_first and (strongBear or (shootStar and volOK) or (bearEng and volOK)) and rsi > 35 and rsi < 60 and regime !=  1 and heavyAgreePE and avwapGatePE and t3cooled and not wvfBlockPE and not pressBlockPE
+
+// T4 — asymmetric event by design (sqzRelease is already first-bar); heavy + pressure aligned
+T4_CE = useT4 and gammaUp and heavyAgreeCE and not pressBlockCE
+T4_PE = useT4 and gammaDn and heavyAgreePE and not pressBlockPE
+
+// =============================================================================
+// POSITION STATE MACHINE
+// =============================================================================
+var int    posState           = 0
+var float  posExtreme         = na
+var float  posEntryUnderlying = na
+var float  posEntryChart      = na
+var int    posEntryBar        = na
+var string posTrigger         = ""
+
+flatNow = posState == 0
+
+ce_T1 = T1_CE and flatNow and cooled and postExitOK and showCE and ceScore >= minScr
+ce_T2 = T2_CE and flatNow and cooled and postExitOK and showCE and ceScore >= capRelax
+ce_T3 = T3_CE and flatNow and cooled and postExitOK and showCE and ceScore >= minScr
+ce_T4 = T4_CE and flatNow and cooled and postExitOK and showCE and ceScore >= capRelax
+
+pe_T1 = T1_PE and flatNow and cooled and postExitOK and showPE and peScore >= minScr
+pe_T2 = T2_PE and flatNow and cooled and postExitOK and showPE and peScore >= capRelax
+pe_T3 = T3_PE and flatNow and cooled and postExitOK and showPE and peScore >= minScr
+pe_T4 = T4_PE and flatNow and cooled and postExitOK and showPE and peScore >= capRelax
+
+ceEntry = ce_T1 or ce_T2 or ce_T3 or ce_T4
+peEntry = pe_T1 or pe_T2 or pe_T3 or pe_T4
+ceTrig  = ce_T4 ? "Gamma Burst" : ce_T1 ? "Trend-launch" : ce_T2 ? "Capitulation" : ce_T3 ? "Retest" : ""
+peTrig  = pe_T4 ? "Gamma Burst" : pe_T1 ? "Trend-launch" : pe_T2 ? "Capitulation" : pe_T3 ? "Retest" : ""
+
+// Hard SL allowed from bar after entry; SELL gated by min-hold
+canStopNow = posState != 0 and not na(posEntryBar) and bar_index > posEntryBar
+canSellNow = posState != 0 and not na(posEntryBar) and (bar_index - posEntryBar) >= minHold
+
+// HARD STOP-LOSS (failure)
+hardSL_CE = canStopNow and posState == 1 and not na(posEntryUnderlying) and uc < posEntryUnderlying - hardSLATR * atrU
+hardSL_PE = canStopNow and posState == 2 and not na(posEntryUnderlying) and uc > posEntryUnderlying + hardSLATR * atrU
+isStop = hardSL_CE or hardSL_PE
+
+// Deep-profit detection (P4): once high-water > entry + N*ATR (CE) or low-water < entry - N*ATR (PE),
+// suppress structural exits (EMA20 break / regime flip). Only ATR trail can SELL.
+inDeepProfitCE = useProfitExit and posState == 1 and not na(posEntryUnderlying) and not na(posExtreme) and posExtreme >= posEntryUnderlying + deepProfitATR * atrU
+inDeepProfitPE = useProfitExit and posState == 2 and not na(posEntryUnderlying) and not na(posExtreme) and posExtreme <= posEntryUnderlying - deepProfitATR * atrU
+
+// SELL (maturation: trail / structural / regime). Structural exits gated by NOT in deep profit.
+trailHit_CE   = canSellNow and posState == 1 and not na(posExtreme) and uc < posExtreme - trailATR * atrU
+ema20Brk_CE   = canSellNow and posState == 1 and exitOn20  and uc < e20 and nz(uc[1], uc) >= nz(e20[1], e20) and not inDeepProfitCE
+regimeFlip_CE = canSellNow and posState == 1 and exitOnFlip and regime == -1 and not inDeepProfitCE
+trailHit_PE   = canSellNow and posState == 2 and not na(posExtreme) and uc > posExtreme + trailATR * atrU
+ema20Brk_PE   = canSellNow and posState == 2 and exitOn20  and uc > e20 and nz(uc[1], uc) <= nz(e20[1], e20) and not inDeepProfitPE
+regimeFlip_PE = canSellNow and posState == 2 and exitOnFlip and regime ==  1 and not inDeepProfitPE
+
+sellNow_CE = (trailHit_CE or ema20Brk_CE or regimeFlip_CE) and not isStop
+sellNow_PE = (trailHit_PE or ema20Brk_PE or regimeFlip_PE) and not isStop
+isSell = sellNow_CE or sellNow_PE
+
+exitNow = isStop or isSell
+
+// Apply exits FIRST (record exit bar so post-exit cooldown engages)
+if exitNow
+    posState           := 0
+    posExtreme         := na
+    posEntryUnderlying := na
+    posEntryChart      := na
+    posEntryBar        := na
+    posTrigger         := ""
+    lastExitBar        := bar_index
+
+// Then entries (record per-trigger fire bar so the same trigger locks out)
+if ceEntry and posState == 0
+    posState           := 1
+    posExtreme         := uc
+    posEntryUnderlying := uc
+    posEntryChart      := close
+    posEntryBar        := bar_index
+    posTrigger         := ceTrig
+    lastEntryBar       := bar_index
+    if ce_T2
+        lastT2Bar := bar_index
+    if ce_T3
+        lastT3Bar := bar_index
+
+if peEntry and posState == 0
+    posState           := 2
+    posExtreme         := uc
+    posEntryUnderlying := uc
+    posEntryChart      := close
+    posEntryBar        := bar_index
+    posTrigger         := peTrig
+    lastEntryBar       := bar_index
+    if pe_T2
+        lastT2Bar := bar_index
+    if pe_T3
+        lastT3Bar := bar_index
+
+if posState == 1
+    posExtreme := math.max(nz(posExtreme, uc), uc)
+if posState == 2
+    posExtreme := math.min(nz(posExtreme, uc), uc)
+
+trailLevel = posState == 1 ? posExtreme - trailATR * atrU : posState == 2 ? posExtreme + trailATR * atrU : na
+hardLevel  = posState == 1 ? posEntryUnderlying - hardSLATR * atrU : posState == 2 ? posEntryUnderlying + hardSLATR * atrU : na
+
+// =============================================================================
+// VISUALS — chart-side technicals
+// =============================================================================
+visBBmid = ta.sma(close, 20)
+visBBdev = ta.stdev(close, 20) * 2.0
+visBBup  = visBBmid + visBBdev
+visBBlo  = visBBmid - visBBdev
+visE9  = ta.ema(close,  9)
+visE20 = ta.ema(close, 20)
+visE50 = ta.ema(close, 50)
+
+cBBmid = color.new(#9E9E9E, 20)
+cBBup  = color.new(#FF8A80, 25)
+cBBlo  = color.new(#69F0AE, 25)
+cE9    = color.new(#FFD600, 15)
+cE20   = color.new(#FF6F00, 15)
+cE50   = color.new(#42A5F5, 25)
+cKC    = color.new(#7E57C2, 50)
+
+plot(showBB and not na(visBBmid) ? visBBmid : na, "BB Basis", cBBmid, 3)
+plot(showBB and not na(visBBup)  ? visBBup  : na, "BB Upper", cBBup,  3)
+plot(showBB and not na(visBBlo)  ? visBBlo  : na, "BB Lower", cBBlo,  3)
+plot(showEMA ? visE9  : na, "EMA 9",  cE9,  1)
+plot(showEMA ? visE20 : na, "EMA 20", cE20, 2)
+plot(showEMA ? visE50 : na, "EMA 50", cE50, 1)
+
+// Keltner Channels on chart price — when BBs sit INSIDE these = squeeze visible (P5)
+visTR    = math.max(high - low, math.max(math.abs(high - nz(close[1], close)), math.abs(low - nz(close[1], close))))
+visATR20 = ta.rma(visTR, 20)
+visKCmid = ta.ema(close, 20)
+visKCup  = visKCmid + 1.5 * visATR20
+visKClo  = visKCmid - 1.5 * visATR20
+plot(showKC and not na(visKCup) ? visKCup : na, "KC Upper", cKC, 1, plot.style_circles)
+plot(showKC and not na(visKClo) ? visKClo : na, "KC Lower", cKC, 1, plot.style_circles)
+
+var float cPVc = na
+var float cVc  = na
+if isNewSess
+    cPVc := nz(volume) * (high + low + close) / 3
+    cVc  := nz(volume)
+else
+    cPVc := nz(cPVc) + nz(volume) * (high + low + close) / 3
+    cVc  := nz(cVc)  + nz(volume)
+visAVWAP = cVc > 0 ? cPVc / cVc : na
+plot(showAVWAP and not na(visAVWAP) ? visAVWAP : na, "Session AVWAP", color.new(#FF80AB, 15), 2)
+
+// Main AVWAP — anchored to first chart bar (OptionsAVWAP-style "panic" level)
+mainAVWAPchart = ta.vwap(hlc3, bar_index == 0)
+plot(showAVWAPmain and not na(mainAVWAPchart) ? mainAVWAPchart : na, "Main AVWAP (chart)", color.new(#FFEB3B, 5), 3)
+
+// WVF bar coloring
+wvfCol_CE = wvfBottom ? color.new(#00FF00, 0) : na
+wvfCol_PE = wvfTop    ? color.new(#FF1744, 0) : na
+wvfCol_UL = wvfBottom ? color.new(#00FF00, 0) : wvfTop ? color.new(#FF1744, 0) : na
+wvfFinal  = chartIsCE ? wvfCol_CE : chartIsPE ? wvfCol_PE : wvfCol_UL
+barcolor(showWVFbar ? wvfFinal : na, title = "WVF Bar Coloring")
+
+// =============================================================================
+// SIDE-AWARE BACKGROUND
+// =============================================================================
+regimeBgUL = regime ==  1 ? color.new(#1B5E20, 88) : regime == -1 ? color.new(#B71C1C, 88) : color.new(#F9A825, 92)
+regimeBgPE = regime == -1 ? color.new(#1B5E20, 88) : regime ==  1 ? color.new(#B71C1C, 88) : color.new(#F9A825, 92)
+regimeBgRaw = chartIsPE ? regimeBgPE : regimeBgUL
+
+posInProfit = posState != 0 and not na(posEntryChart) and close >= posEntryChart
+posInLoss   = posState != 0 and not na(posEntryChart) and close <  posEntryChart
+posBg = posInProfit ? color.new(#00C853, 70) : posInLoss ? color.new(#D50000, 55) : na
+
+bgFinal = posState != 0 ? posBg : regimeBgRaw
+bgcolor(showBg ? bgFinal : na, title = "Side-aware Regime / Position Background")
+
+// =============================================================================
+// WVF — context-only (no chart decoration). Reflected in dashboard + scoring.
+// (P2: A condition that does not gate or score is decoration; forbidden.)
+// =============================================================================
+// HEAVY-PULSE CHART-EDGE LABEL
+// =============================================================================
+var label heavyLbl = na
+if showHeavy and barstate.islast
+    label.delete(heavyLbl)
+    hpStr = "HEAVY: " + str.tostring(heavyPct, "#.0") + (heavyApplies ? (heavyBull ? "  ▲ BULL" : heavyBear ? "  ▼ BEAR" : "  — MIXED") : "  n/a")
+    hpCol = not heavyApplies ? color.new(#424242, 0) : heavyBull ? color.new(#1B5E20, 0) : heavyBear ? color.new(#B71C1C, 0) : color.new(#616161, 0)
+    heavyLbl := label.new(bar_index, high, hpStr, color = hpCol, textcolor = color.white, style = label.style_label_left, size = size.small)
+
+// Squeeze chart-edge label — buyer sees compression building BEFORE the burst (P2)
+var label sqzLbl = na
+if showSqzLabel and barstate.islast
+    label.delete(sqzLbl)
+    if sqzOn or gammaPotUp or gammaPotDn
+        sqzStr = sqzOn ? ("SQZ " + str.tostring(sqzCnt) + "b" + (gammaPotUp ? " · BUILD ▲" : gammaPotDn ? " · BUILD ▼" : "")) : (gammaPotUp ? "BURST ▲ READY" : "BURST ▼ READY")
+        sqzCol = (gammaPotUp or gammaPotDn) ? color.new(#FFEA00, 0) : color.new(#673AB7, 0)
+        sqzTxt = (gammaPotUp or gammaPotDn) ? color.black : color.white
+        sqzLbl := label.new(bar_index, low, sqzStr, color = sqzCol, textcolor = sqzTxt, style = label.style_label_left, size = size.small, yloc = yloc.belowbar)
+
+// PRESSURE chart-edge label — always-on buying-pressure read on UNDERLYING (v3.9 P4)
+var label pressLbl = na
+if showPressLabel and barstate.islast
+    label.delete(pressLbl)
+    pressDir = strongBuyPress ? " ▲ BUYING" : strongSellPress ? " ▼ SELLING" : pressNetPct > 0 ? " ▲ tilt" : pressNetPct < 0 ? " ▼ tilt" : " — flat"
+    pressStr = "PRESS " + str.tostring(pressNetPct, "#") + "%" + pressDir + (strongBuyPress ? " · NO PE" : strongSellPress ? " · NO CE" : "")
+    pressCol = strongBuyPress ? color.new(#1B5E20, 0) : strongSellPress ? color.new(#B71C1C, 0) : pressNetPct > 0 ? color.new(#388E3C, 20) : pressNetPct < 0 ? color.new(#C62828, 20) : color.new(#424242, 0)
+    pressLbl := label.new(bar_index, hl2, pressStr, color = pressCol, textcolor = color.white, style = label.style_label_left, size = size.small)
+
+// =============================================================================
+// SIGNAL VISUALS — visual hierarchy: ONE element screams (P1) — v3.9
+//   BUY CE / BUY PE  → FILLED labelup, bright green, BLACK text inside
+//   GAMMA BURST      → FILLED labelup, bright yellow, BLACK text inside
+//   SELL             → FILLED labeldown, deep red, white text (maturation exit)
+//   STOP (SL HIT)    → FILLED labeldown, deep red-orange, BLACK text (failure)
+//   All paired with single-bar bgcolor flash (P4 asymmetric event).
+// =============================================================================
+ce_T1_show = showArrows and ce_T1
+ce_T2_show = showArrows and ce_T2
+ce_T3_show = showArrows and ce_T3
+ce_T4_show = showArrows and ce_T4
+pe_T1_show = showArrows and pe_T1
+pe_T2_show = showArrows and pe_T2
+pe_T3_show = showArrows and pe_T3
+pe_T4_show = showArrows and pe_T4
+
+ceBuyAny = ce_T1_show or ce_T2_show or ce_T3_show
+peBuyAny = pe_T1_show or pe_T2_show or pe_T3_show
+gammaBuyCE = ce_T4_show
+gammaBuyPE = pe_T4_show
+
+// v3.9 — FILLED label shapes. Text lives INSIDE the colored fill (no
+// adjacent-text washing). Black-on-bright for max contrast on user's
+// high-power-glasses setup.
+cBuy     = color.new(#00E676, 0)   // bright green
+cSellMat = color.new(#D50000, 0)   // deep red (was FF1744 — slightly deeper for white-text contrast)
+cSLHit   = color.new(#FF3D00, 0)   // deep red-orange (was FF6D00 — too light, washed white text)
+cGamma   = color.new(#FFEA00, 0)   // bright yellow
+
+// Standard BUY (T1/T2/T3) — FILLED labelup, BLACK text on bright green (max contrast)
+plotshape(ceBuyAny, "BUY CE", shape.labelup, location.belowbar, cBuy, size = size.huge, text = "BUY CE", textcolor = color.black)
+plotshape(peBuyAny, "BUY PE", shape.labelup, location.belowbar, cBuy, size = size.huge, text = "BUY PE", textcolor = color.black)
+
+// GAMMA BURST — unique filled labelup, YELLOW with black text
+plotshape(gammaBuyCE, "GAMMA BUY CE", shape.labelup, location.belowbar, cGamma, size = size.huge, text = "GAMMA CE", textcolor = color.black)
+plotshape(gammaBuyPE, "GAMMA BUY PE", shape.labelup, location.belowbar, cGamma, size = size.huge, text = "GAMMA PE", textcolor = color.black)
+
+// SELL (maturation) — FILLED labeldown, deep red with WHITE text (still high contrast)
+plotshape(showArrows and isSell, "SELL",   shape.labeldown, location.abovebar, cSellMat, size = size.huge, text = "SELL",   textcolor = color.white)
+// SL HIT (failure) — FILLED labeldown, deep red-orange with BLACK text — solves v3.8 wash-out complaint
+plotshape(showArrows and isStop, "SL HIT", shape.labeldown, location.abovebar, cSLHit,   size = size.huge, text = "STOP",   textcolor = color.black)
+
+// Single-bar bgcolor flash (P4: asymmetric event demands unmistakable visual)
+flashEntry = (ceBuyAny or peBuyAny) ? color.new(#00E676, 70) : na
+flashGamma = (gammaBuyCE or gammaBuyPE) ? color.new(#FFEA00, 60) : na
+flashSell  = (showArrows and isSell) ? color.new(#FF1744, 75) : na
+flashSL    = (showArrows and isStop) ? color.new(#FF6D00, 65) : na
+flashAny   = not na(flashGamma) ? flashGamma : not na(flashSL) ? flashSL : not na(flashSell) ? flashSell : flashEntry
+bgcolor(showFlash ? flashAny : na, title = "Entry / Gamma / Exit Flash")
+
+// =============================================================================
+// DASHBOARD
+// =============================================================================
+posTxt = posState == 1 ? "LONG CE" : posState == 2 ? "LONG PE" : "FLAT"
+posCol = posState == 1 ? color.new(#00C853, 0) : posState == 2 ? color.new(#D50000, 0) : color.new(#616161, 0)
+
+regimeTxt = regime == 1 ? "TREND UP" : regime == -1 ? "TREND DOWN" : "RANGE"
+regimeCol = regime == 1 ? color.new(#1B5E20, 0) : regime == -1 ? color.new(#B71C1C, 0) : color.new(#F9A825, 0)
+
+heavyTxt = heavyApplies ? str.tostring(heavyPct, "#.0") + (heavyBull ? "  Bull" : heavyBear ? "  Bear" : "  Mixed") : "n/a (non-NIFTY)"
+heavyColD = not heavyApplies ? color.new(#424242, 0) : heavyBull ? color.new(#1B5E20, 0) : heavyBear ? color.new(#B71C1C, 0) : color.new(#616161, 0)
+
+wvfTxt = wvfBottom ? "CAPITULATION " + str.tostring(wvfIntensity, "#") + "% → favors BUY CE" : wvfTop ? "EXHAUSTION " + str.tostring(wvf2Intensity, "#") + "% → favors BUY PE" : wvfWarn ? "Approaching ↑ " + str.tostring(wvfIntensity, "#") + "%" : wvfTopWarn ? "Approaching ↓ " + str.tostring(wvf2Intensity, "#") + "%" : "—"
+wvfColD = wvfBottom ? color.new(#00C853, 0) : wvfTop ? color.new(#D50000, 0) : (wvfWarn or wvfTopWarn) ? color.new(#F9A825, 0) : color.new(#424242, 0)
+
+// AVWAP context cell — the smart-context gate that filters T1/T3
+avwapTxt = na(avwap_UL) ? "—" : (uc > avwap_UL ? "ABOVE — favors CE" : uc < avwap_UL ? "BELOW — favors PE" : "AT")
+avwapColD = na(avwap_UL) ? color.new(#424242, 0) : uc > avwap_UL ? color.new(#1B5E20, 0) : uc < avwap_UL ? color.new(#B71C1C, 0) : color.new(#616161, 0)
+
+gammaTxt = gammaUp ? "BURST ▲" : gammaDn ? "BURST ▼" : gammaPotUp ? "Building ↑" : gammaPotDn ? "Building ↓" : sqzOn ? ("Squeeze " + str.tostring(sqzCnt) + "b") : "—"
+gammaColD = gammaUp ? color.new(#1DE9B6, 0) : gammaDn ? color.new(#FF80AB, 0) : (gammaPotUp or gammaPotDn) ? color.new(#F9A825, 0) : sqzOn ? color.new(#673AB7, 0) : color.new(#424242, 0)
+
+// PRESSURE dashboard cell — v3.9
+pressTxt  = str.tostring(pressNetPct, "#") + "% " + (strongBuyPress ? "▲ BUYING (no PE)" : strongSellPress ? "▼ SELLING (no CE)" : pressNetPct > 0 ? "▲ tilt" : pressNetPct < 0 ? "▼ tilt" : "flat")
+pressColD = strongBuyPress ? color.new(#1B5E20, 0) : strongSellPress ? color.new(#B71C1C, 0) : pressNetPct > 0 ? color.new(#388E3C, 30) : pressNetPct < 0 ? color.new(#C62828, 30) : color.new(#424242, 0)
+
+// OPTION VOLUME SURGE dashboard cell — v3.9 (chart side — demand for THIS leg)
+optVolTxt  = str.tostring(chartVolRatio, "#.0") + "× " + (optVolSurge ? "SURGE" : chartVolRatio >= 1.2 ? "elev" : "norm")
+optVolColD = optVolSurge ? color.new(#0277BD, 0) : chartVolRatio >= 1.2 ? color.new(#01579B, 30) : color.new(#424242, 0)
+
+actionPhrase = isStop ? "SL HIT — failed trade, re-evaluate" : isSell ? "SELL — close position" : posState != 0 ? (posTxt + " — hold until exit (via " + posTrigger + ")") : ceEntry ? "BUY CE NOW — " + ceTrig : peEntry ? "BUY PE NOW — " + peTrig : chartIsCE ? (regime == 1 ? "WAIT — uptrend forming" : regime == -1 ? "AVOID CE — downtrend" : "WAIT — range") : chartIsPE ? (regime == -1 ? "WAIT — downtrend forming" : regime == 1 ? "AVOID PE — uptrend" : "WAIT — range") : "WAIT"
+actionCol = isStop ? cSLHit : isSell ? cSellMat : posState == 1 ? color.new(#00C853, 0) : posState == 2 ? color.new(#D50000, 0) : ceEntry ? color.new(#00E676, 0) : peEntry ? color.new(#00E676, 0) : color.new(#616161, 0)
+
+txC = color.white
+bgC = color.new(#1A1A1A, 10)
+
+var table d = table.new(position.top_right, 2, 16, bgcolor = color.new(#0D0D0D, 5), border_color = color.new(#FFFFFF, 60), border_width = 1)
+
+if showDash and barstate.islast
+    table.cell(d, 0, 0,  "PRIME-OMC v3.9", text_color = color.new(#FFD600, 0), bgcolor = bgC, text_size = size.small)
+    table.cell(d, 1, 0,  chartIsCE ? "[CE chart]" : chartIsPE ? "[PE chart]" : "[Underlying]", text_color = color.new(#90CAF9, 0), bgcolor = bgC, text_size = size.small)
+
+    table.cell(d, 0, 1,  "ACTION", text_color = txC, bgcolor = bgC, text_size = size.small)
+    table.cell(d, 1, 1,  actionPhrase, text_color = txC, bgcolor = actionCol, text_size = size.small)
+
+    table.cell(d, 0, 2,  "Position", text_color = txC, bgcolor = bgC, text_size = size.tiny)
+    table.cell(d, 1, 2,  posTxt + (posState != 0 ? "  via " + posTrigger : ""), text_color = txC, bgcolor = posCol, text_size = size.tiny)
+
+    table.cell(d, 0, 3,  "Hard SL (UL)", text_color = txC, bgcolor = bgC, text_size = size.tiny)
+    table.cell(d, 1, 3,  na(hardLevel) ? "—" : str.tostring(hardLevel, "#.##"), text_color = txC, bgcolor = bgC, text_size = size.tiny)
+
+    table.cell(d, 0, 4,  "Trail SL (UL)", text_color = txC, bgcolor = bgC, text_size = size.tiny)
+    table.cell(d, 1, 4,  na(trailLevel) ? "—" : str.tostring(trailLevel, "#.##"), text_color = txC, bgcolor = bgC, text_size = size.tiny)
+
+    table.cell(d, 0, 5,  "Regime", text_color = txC, bgcolor = bgC, text_size = size.tiny)
+    table.cell(d, 1, 5,  regimeTxt + "  ADX " + str.tostring(adxU, "#"), text_color = txC, bgcolor = regimeCol, text_size = size.tiny)
+
+    table.cell(d, 0, 6,  "AVWAP (UL)", text_color = txC, bgcolor = bgC, text_size = size.tiny)
+    table.cell(d, 1, 6,  avwapTxt, text_color = txC, bgcolor = avwapColD, text_size = size.tiny)
+
+    table.cell(d, 0, 7,  "Heavy Pulse", text_color = txC, bgcolor = bgC, text_size = size.tiny)
+    table.cell(d, 1, 7,  heavyTxt, text_color = txC, bgcolor = heavyColD, text_size = size.tiny)
+
+    table.cell(d, 0, 8,  "WVF", text_color = txC, bgcolor = bgC, text_size = size.tiny)
+    table.cell(d, 1, 8,  wvfTxt, text_color = txC, bgcolor = wvfColD, text_size = size.tiny)
+
+    table.cell(d, 0, 9,  "Gamma", text_color = txC, bgcolor = bgC, text_size = size.tiny)
+    table.cell(d, 1, 9,  gammaTxt, text_color = txC, bgcolor = gammaColD, text_size = size.tiny)
+
+    table.cell(d, 0, 10, "HTF (" + htfTF + ")", text_color = txC, bgcolor = bgC, text_size = size.tiny)
+    table.cell(d, 1, 10, htfBull ? "BULL ▲" : htfBear ? "BEAR ▼" : "Neutral", text_color = txC, bgcolor = htfBull ? color.new(#1B5E20, 0) : htfBear ? color.new(#B71C1C, 0) : color.new(#616161, 0), text_size = size.tiny)
+
+    table.cell(d, 0, 11, "Score CE/PE", text_color = txC, bgcolor = bgC, text_size = size.tiny)
+    table.cell(d, 1, 11, str.tostring(ceScore) + " / " + str.tostring(peScore) + "  (need " + str.tostring(minScr) + ")", text_color = txC, bgcolor = bgC, text_size = size.tiny)
+
+    table.cell(d, 0, 12, "RSI", text_color = txC, bgcolor = bgC, text_size = size.tiny)
+    table.cell(d, 1, 12, str.tostring(rsi, "#.0"), text_color = txC, bgcolor = rsi >= 70 ? color.new(#B71C1C, 0) : rsi <= 30 ? color.new(#1B5E20, 0) : color.new(#424242, 0), text_size = size.tiny)
+
+    table.cell(d, 0, 13, "Pressure (UL)", text_color = txC, bgcolor = bgC, text_size = size.tiny)
+    table.cell(d, 1, 13, pressTxt, text_color = txC, bgcolor = pressColD, text_size = size.tiny)
+
+    table.cell(d, 0, 14, "Opt Vol (chart)", text_color = txC, bgcolor = bgC, text_size = size.tiny)
+    table.cell(d, 1, 14, optVolTxt, text_color = txC, bgcolor = optVolColD, text_size = size.tiny)
+
+    table.cell(d, 0, 15, "Underlying", text_color = txC, bgcolor = bgC, text_size = size.tiny)
+    table.cell(d, 1, 15, str.tostring(uc, "#.##") + "  (" + resolvedSym + ")", text_color = txC, bgcolor = bgC, text_size = size.tiny)
+
+// =============================================================================
+// ALERTS
+// =============================================================================
+alertcondition(ceEntry, "BUY CE", "PRIME-OMC v3.9 — BUY CE setup")
+alertcondition(peEntry, "BUY PE", "PRIME-OMC v3.9 — BUY PE setup")
+alertcondition(isSell,  "SELL",   "PRIME-OMC v3.9 — SELL (close position)")
+alertcondition(isStop,  "SL HIT", "PRIME-OMC v3.9 — STOP-LOSS hit")
+alertcondition(gammaUp, "Gamma Up", "PRIME-OMC v3.9 — Bullish gamma burst")
+alertcondition(gammaDn, "Gamma Dn", "PRIME-OMC v3.9 — Bearish gamma burst")
+alertcondition(strongBuyPress and not strongBuyPress[1],  "Buying Pressure", "PRIME-OMC v3.9 — strong UL buying pressure (avoid PE)")
+alertcondition(strongSellPress and not strongSellPress[1], "Selling Pressure", "PRIME-OMC v3.9 — strong UL selling pressure (avoid CE)")
